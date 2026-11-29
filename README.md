@@ -1,0 +1,172 @@
+# poe2-dual-pad
+
+用一个手柄同时控制两个角色 —— 把物理手柄的输入镜像到虚拟手柄，让支持同屏双人的游戏以为有两个玩家。
+
+**One controller, two characters.** Mirrors a physical gamepad onto a virtual one so a local co-op game thinks two players are connected. Built and tested with **Path of Exile 2** on Windows 11.
+
+> 中文说明为主，末尾有 English summary。
+
+---
+
+## 它解决什么问题
+
+支持同屏双人的游戏需要**两个手柄**才能开出两个玩家。如果你想一个人双开（带个小号跟跑），就得让系统"看见"两个手柄。
+
+本工具不读游戏内存、不注入键鼠、不修改游戏文件 —— 它只是**创建一个系统级虚拟手柄设备**（通过 [ViGEmBus](https://github.com/nefarius/ViGEmBus)），然后把物理手柄的状态抄送过去。游戏无法分辨虚拟手柄和真手柄。
+
+```
+物理手柄 ──读一次──┬──→ 虚拟手柄 ──→ 游戏（玩家 2）
+                  └──→ 游戏（玩家 1，游戏直接读物理手柄）
+```
+
+## 功能
+
+| 热键 | 模式 | 玩家 1 | 玩家 2 |
+|---|---|---|---|
+| **F5** | 完全同步 | 全部操作 | 全部操作 |
+| **F6** | 2P 跟随 | 全部操作 | 只转发左摇杆（跟着走，不放技能、不喝药） |
+| **F7** | 仅操作 1P | 全部操作 | 完全静止 |
+| **F9** | 视觉跟随 | 全部操作 | **读小地图自动追 1P** |
+
+**视觉跟随**：周期性截取右上角小地图，按颜色找出两个玩家光标，算出「2P → 1P」的方向向量，转成左摇杆输出。实测 20 Hz 刷新、单帧 ~14 ms、端到端延迟约 60 ms。
+
+两条安全设计：
+
+- **只找到一个光标 → 不输出**（宁可不走，也不瞎跑）
+- **游戏不在前台 → 全部归零**（切出去之后角色不会继续跑）
+
+## 环境要求
+
+| 组件 | 说明 |
+|---|---|
+| Windows 10/11 | 开发与测试环境：Windows 11 26300 |
+| Python 3.10+ | 需要 tkinter 之外的常规包即可 |
+| **ViGEmBus 驱动** | 必须安装，虚拟手柄靠它。从 [releases](https://github.com/nefarius/ViGEmBus/releases) 下载，**需要管理员权限安装并重启** |
+| 手柄 | 任何 XInput 设备（Xbox 360 / Xbox One / Series / 兼容第三方） |
+
+## 安装
+
+```bash
+# 1) 装 ViGEmBus 驱动（管理员运行安装包，然后重启）
+#    https://github.com/nefarius/ViGEmBus/releases
+
+# 2) 装 Python 依赖
+pip install vgamepad mss numpy scipy pynput pillow
+```
+
+`scipy` 用于连通域标记。没装也能跑（会退化成纯 Python 的洪水填充，慢一些）。
+
+## 使用
+
+```
+双击 start_windows.bat
+```
+
+或者手动：
+
+```bash
+python -u poe2_dual_pad.py                # 默认：完全同步模式
+python -u poe2_dual_pad.py --mode vision  # 直接视觉跟随
+python -u poe2_dual_pad.py --dry-run      # 只看手柄输入，不建虚拟手柄
+python -u poe2_dual_pad.py --detect       # 只检测手柄有没有连上
+python -u poe2_dual_pad.py --log-vision   # 记录视觉跟随每帧数据到 CSV
+```
+
+### ⚠️ 启动顺序很重要
+
+```
+1. 启动本工具（默认 F5 完全同步）
+2. 在游戏里按 A，让玩家 2 加入      ← 视觉跟随模式不按任何键，加不进来
+3. 按 F9 切到视觉跟随
+```
+
+如果一启动就是 `--mode vision`，玩家 2 会卡在「按下 A 加入」进不来。
+
+### 参数
+
+| 参数 | 说明 |
+|---|---|
+| `--mode {both,follow,p1,vision}` | 启动时的模式，默认 `both` |
+| `--pads {1,2}` | 建几个虚拟手柄。物理手柄对游戏可见时用 1（默认）；物理手柄已隐藏时用 2 |
+| `--slot {0..3}` | 手动指定物理手柄的 XInput 槽位（防自镜像死循环） |
+| `--focus-exe NAME` | 只有此前台进程运行时才输出手柄，默认 `pathofexile`，传空字符串关闭 |
+| `--log-vision` | 视觉跟随的每帧数据写成 CSV，调参和排查用 |
+| `--no-cleanup` | 启动时不清理旧的残留实例 |
+
+## 小地图识别怎么工作
+
+```
+① 抓图      mss 只抓小地图那块矩形（约 512×432）      ~6.5 ms
+② 转 RGB    np.frombuffer(bgra).reshape[:,:,2::-1]     0.3 ms   零拷贝
+③ 颜色阈值  纯通道比较，一次算出橙 + 蓝两个掩码           2.2 ms
+④ 连通域    「橙∪蓝」合并做一次标记，再按平均色分类       5.3 ms
+⑤ 求向量    dx,dy → 归一化 → 摇杆                      0.1 ms
+─────────────────────────────────────────────
+                                          单帧 ≈ 13.7 ms
+```
+
+**没有用模板匹配、机器学习或 OCR。** 游戏 UI 画的光标颜色是固定的，所以纯颜色阈值就够 —— 但前提是**先从截图里量准 RGB**，不能猜。
+
+默认值是 PoE2 在 2560×1440 下的实测结果：
+
+```python
+P1_COLOR = (185, 75, 24)    # 橙，玩家 1
+P2_COLOR = (  1, 60, 145)   # 蓝，玩家 2
+```
+
+**换游戏或换分辨率必须重新量。** 详细方法见 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 第 4 节。
+
+离线验证识别是否准确：
+
+```bash
+python minimap_follow.py 你的截图.png
+```
+
+## 踩过的坑（都已处理，写下来方便别人）
+
+| 现象 | 根因 | 处理 |
+|---|---|---|
+| 按键疯狂抖动、松手还在动 | 脚本扫「第一个连上的手柄」时读到了自己创建的虚拟手柄，形成自镜像死循环 | 在创建虚拟手柄**之前**锁定物理槽位；支持 `--slot` |
+| 刚创建虚拟手柄就检测，报「没有新设备」 | ViGEm 创建设备后需要时间才进 XInput 枚举 | 创建后 `sleep(0.8)` 再枚举 |
+| 强杀脚本后下次变 3 个手柄、游戏认错玩家 | 强杀只杀外层进程，Python 子进程存活，虚拟手柄一直挂着 | 启动时自动清理旧实例 |
+| 2P 乱跑 / 方向乱指 | 颜色阈值太松，抓到了小地图上的其它橙色元素（火把、图标、红色敌人点） | 收紧 B 通道（`B<55`）+ 限制块大小 + **跳变门限**（70 px/帧） |
+| 2P 抽搐、来回抖 | 比例控制增益过高 + 60 ms 延迟 → 极限环震荡 | 滞回（14 px 进 / 7 px 出）+ 力度上限 0.85 + 加速度限幅 |
+| 切出游戏后角色还在动 | 没有前台检测 | 前台不是目标进程时，所有虚拟手柄输出零 |
+| 看不到实时输出 | stdout 缓冲 | 启动加 `-u`，脚本内也设 `line_buffering=True` |
+
+## 已知限制
+
+- **障碍物**：视觉跟随是直线朝 1P 走，撞墙后要等 1P 走开、方向变了才会自己绕。开阔地没问题。
+- **2P 跑出小地图视野**：检测不到 → 停止输出（不打方向乱跑，但会卡在原地）。
+- **小地图刷新率**：如果游戏的小地图本身刷新得慢，那就是瓶颈，提采样率也没用。
+- **只支持 XInput 手柄**。DS4/DualSense 需要先用 DS4Windows 之类转成 XInput，或用 HidHide 方案。
+
+## 免责声明
+
+- 本工具**不读游戏内存、不注入键鼠、不修改游戏文件**，只创建一个虚拟 HID 设备。
+- 但**任何自动化或多开行为都可能违反游戏的服务条款**。使用前请自行确认你玩的游戏是否允许。
+- 作者不对因使用本工具导致的账号处罚、数据丢失或其它后果负责。
+
+## 致谢
+
+- [ViGEmBus](https://github.com/nefarius/ViGEmBus) by Nefarius Software Solutions —— 虚拟手柄驱动
+- [vgamepad](https://github.com/yannbouteiller/vgamepad) —— ViGEmBus 的 Python 绑定
+- [mss](https://github.com/BoboTiG/python-mss) —— 快速屏幕抓取
+
+## License
+
+MIT —— 见 [LICENSE](LICENSE)
+
+---
+
+## English summary
+
+A Windows tool that mirrors one physical XInput gamepad onto a virtual one (via ViGEmBus) so a local co-op game sees two players. Built for Path of Exile 2.
+
+**Features:** four modes (full sync / follow / player-1 only / vision-follow), hot-switchable at runtime with F5–F7, F9. Vision-follow locates both players on the minimap by colour, computes the direction vector, and drives the virtual stick — about 60 ms end-to-end latency.
+
+**Requires:** Windows 10/11, Python 3.10+, the ViGEmBus driver (admin install + reboot), `pip install vgamepad mss numpy scipy pynput pillow`.
+
+**Safety:** no memory reading, no input injection, no game modification. Outputs zero when the game is not focused, and refuses to steer when only one cursor is found.
+
+**Disclaimer:** automation and multiboxing may violate a game's Terms of Service — check before use.

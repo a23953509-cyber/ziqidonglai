@@ -1,0 +1,682 @@
+﻿# -*- coding: utf-8 -*-
+"""PoE2 单手柄双开 —— 带模式切换。
+
+一个物理手柄 → 两个角色。支持在游戏运行中随时切换"哪些输入送往哪个角色"。
+
+模式
+----
+    F5  完全同步   1P、2P 收到完全相同的操作（一起走、一起打）
+    F6  2P跟随     1P 完整操作；2P 只收到左摇杆（跟着走，不放技能、不喝药）
+    F7  仅操作1P   1P 完整操作；2P 完全静止
+    F8  仅操作2P   ← 需要物理手柄已隐藏（--pads 2），否则不可用
+
+两种硬件布局
+------------
+    --pads 1（默认，物理手柄对游戏可见）
+        物理手柄 = 1P（脚本无法拦截，所以"仅操作2P"不可用）
+        虚拟手柄 = 2P
+
+    --pads 2（物理手柄已用 HidHide 隐藏，需要 2 个虚拟手柄）
+        虚拟A = 1P，虚拟B = 2P，全部归脚本控制 → 四种模式都可用
+
+依赖
+----
+    pip install vgamepad pynput
+    ViGEmBus 驱动（内核驱动，需管理员安装）
+    HidHide（仅在 --pads 2 时需要，同样是内核驱动）
+
+用法
+----
+    python poe2_dual_pad.py                 # 物理可见，1 个虚拟手柄
+    python poe2_dual_pad.py --pads 2        # 物理已隐藏，2 个虚拟手柄
+    python poe2_dual_pad.py --dry-run       # 只看输入，不建虚拟手柄
+    python poe2_dual_pad.py --detect        # 只检测手柄
+"""
+import argparse
+import ctypes
+import ctypes.wintypes as wt
+import math as _math
+import os
+import sys
+import threading
+import time
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+except Exception:
+    pass
+
+# 2P"跟随"时是否也转发右摇杆。False = 只转发左摇杆（纯走路）。
+MOVE_INCLUDE_RIGHT_STICK = False
+
+# 2P"跟随"时是否也转发方向键。PoE2 里方向键多用于界面，默认关。
+MOVE_INCLUDE_DPAD = False
+
+MODE_ORDER = ["both", "follow", "p1", "p2", "vision"]
+MODE_LABEL = {
+    "both": "完全同步（1P=2P 全部操作）",
+    "follow": "2P跟随（2P 只走路，不放技能）",
+    "p1": "仅操作 1P（2P 静止）",
+    "p2": "仅操作 2P（1P 静止）",
+    "vision": "视觉跟随（2P 看小地图自动追 1P）",
+}
+MODE_KEYS = {"both": "F5", "follow": "F6", "p1": "F7", "p2": "F8", "vision": "F9"}
+
+# 每个模式下 (P1 通道, P2 通道)
+#   full = 摇杆+扳机+全部按键
+#   move = 只摇杆
+#   none = 完全静止
+#   vision = 由小地图视觉驱动摇杆（只走，不按键）
+ROUTING = {
+    "both": ("full", "full"),
+    "follow": ("full", "move"),
+    "p1": ("full", "none"),
+    "p2": ("none", "full"),
+    "vision": ("full", "vision"),
+}
+
+# 视觉跟随的刷新频率（秒）。截图+识别约 2~4ms，20Hz 足够。
+VISION_INTERVAL = 0.05
+
+
+
+# --------------------------------------------------------------------------- #
+# XInput
+# --------------------------------------------------------------------------- #
+class XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [
+        ("wButtons", wt.WORD),
+        ("bLeftTrigger", wt.BYTE),
+        ("bRightTrigger", wt.BYTE),
+        ("sThumbLX", ctypes.c_short),
+        ("sThumbLY", ctypes.c_short),
+        ("sThumbRX", ctypes.c_short),
+        ("sThumbRY", ctypes.c_short),
+    ]
+
+
+class XINPUT_STATE(ctypes.Structure):
+    _fields_ = [("dwPacketNumber", wt.DWORD), ("Gamepad", XINPUT_GAMEPAD)]
+
+
+ERROR_DEVICE_NOT_CONNECTED = 1167
+
+BUTTONS = [
+    (0x1000, "A"), (0x2000, "B"), (0x4000, "X"), (0x8000, "Y"),
+    (0x0100, "LB"), (0x0200, "RB"),
+    (0x0020, "BACK"), (0x0010, "START"),
+    (0x0040, "LS"), (0x0080, "RS"),
+    (0x0001, "上"), (0x0002, "下"), (0x0004, "左"), (0x0008, "右"),
+]
+
+DPAD_MASK = 0x0001 | 0x0002 | 0x0004 | 0x0008
+
+
+def load_xinput():
+    for dll in ("xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"):
+        try:
+            return dll, ctypes.WinDLL(dll)
+        except OSError:
+            continue
+    raise RuntimeError("未能加载 xinput DLL")
+
+
+def connected_slots(xi):
+    st = XINPUT_STATE()
+    return [i for i in range(4) if xi.XInputGetState(i, ctypes.byref(st)) == 0]
+
+
+def find_gamepad(xi):
+    for i in range(4):
+        st = XINPUT_STATE()
+        if xi.XInputGetState(i, ctypes.byref(st)) == 0:
+            return i
+    return None
+
+
+def read_state(xi, slot):
+    st = XINPUT_STATE()
+    if xi.XInputGetState(slot, ctypes.byref(st)) != 0:
+        return None
+    return st.Gamepad
+
+
+def describe(g):
+    pressed = [name for bit, name in BUTTONS if g.wButtons & bit]
+    f = lambda v: round(v / 327.68)
+    return "按键[%-24s] 左(%4d,%4d) 右(%4d,%4d) LT=%3d RT=%3d" % (
+        ",".join(pressed) if pressed else "-",
+        f(g.sThumbLX), f(g.sThumbLY), f(g.sThumbRX), f(g.sThumbRY),
+        g.bLeftTrigger, g.bRightTrigger)
+
+
+# --------------------------------------------------------------------------- #
+# 虚拟手柄接收端
+# --------------------------------------------------------------------------- #
+def build_button_map(vg):
+    B = vg.XUSB_BUTTON
+    return {
+        0x0001: B.XUSB_GAMEPAD_DPAD_UP, 0x0002: B.XUSB_GAMEPAD_DPAD_DOWN,
+        0x0004: B.XUSB_GAMEPAD_DPAD_LEFT, 0x0008: B.XUSB_GAMEPAD_DPAD_RIGHT,
+        0x0010: B.XUSB_GAMEPAD_START, 0x0020: B.XUSB_GAMEPAD_BACK,
+        0x0040: B.XUSB_GAMEPAD_LEFT_THUMB, 0x0080: B.XUSB_GAMEPAD_RIGHT_THUMB,
+        0x0100: B.XUSB_GAMEPAD_LEFT_SHOULDER, 0x0200: B.XUSB_GAMEPAD_RIGHT_SHOULDER,
+        0x1000: B.XUSB_GAMEPAD_A, 0x2000: B.XUSB_GAMEPAD_B,
+        0x4000: B.XUSB_GAMEPAD_X, 0x8000: B.XUSB_GAMEPAD_Y,
+    }
+
+
+class PadSink:
+    """一个虚拟手柄的写入端，按通道（full/move/none）过滤输入。"""
+
+    def __init__(self, pad, btnmap, name):
+        self.pad = pad
+        self.btnmap = btnmap
+        self.name = name
+        self.prev_buttons = 0
+        self.channel = None
+        self.frames = 0
+
+    def _neutral(self):
+        """完全归零。"""
+        try:
+            self.pad.reset()
+            self.pad.update()
+        except Exception:
+            pass
+        self.prev_buttons = 0
+
+    def apply(self, g, channel):
+        if channel == "vision":
+            # 视觉通道由外部直接写摇杆，这里不处理
+            return
+        if channel != self.channel:
+            # 模式切换瞬间先归零，避免残留按键/摇杆
+            self._neutral()
+            self.channel = channel
+            if channel == "none":
+                return
+
+        if channel == "none":
+            return
+
+        # 摇杆
+        self.pad.left_joystick(x_value=g.sThumbLX, y_value=g.sThumbLY)
+        if channel == "move":
+            if MOVE_INCLUDE_RIGHT_STICK:
+                self.pad.right_joystick(x_value=g.sThumbRX, y_value=g.sThumbRY)
+            else:
+                self.pad.right_joystick(x_value=0, y_value=0)
+            self.pad.left_trigger(value=0)
+            self.pad.right_trigger(value=0)
+            # 只转发方向键（若开启），其余按键一律松开
+            allowed = DPAD_MASK if MOVE_INCLUDE_DPAD else 0
+            target = g.wButtons & allowed
+        else:  # full
+            self.pad.right_joystick(x_value=g.sThumbRX, y_value=g.sThumbRY)
+            self.pad.left_trigger(value=g.bLeftTrigger)
+            self.pad.right_trigger(value=g.bRightTrigger)
+            target = g.wButtons
+
+        changed = target ^ self.prev_buttons
+        for bit, vgbtn in self.btnmap.items():
+            if changed & bit:
+                if target & bit:
+                    self.pad.press_button(button=vgbtn)
+                else:
+                    self.pad.release_button(button=vgbtn)
+        self.pad.update()
+        self.prev_buttons = target
+        self.frames += 1
+
+    def apply_stick_only(self, sx, sy):
+        """只写摇杆，松开所有按键/扳机。用于视觉跟随通道。"""
+        if self.channel != "vision":
+            self._neutral()
+            self.channel = "vision"
+        self.pad.left_joystick(x_value=int(sx), y_value=int(sy))
+        self.pad.right_joystick(x_value=0, y_value=0)
+        self.pad.left_trigger(value=0)
+        self.pad.right_trigger(value=0)
+        if self.prev_buttons:
+            for bit, vgbtn in self.btnmap.items():
+                if self.prev_buttons & bit:
+                    self.pad.release_button(button=vgbtn)
+            self.prev_buttons = 0
+        self.pad.update()
+        self.frames += 1
+
+
+# --------------------------------------------------------------------------- #
+# 模式管理
+# --------------------------------------------------------------------------- #
+class ModeState:
+    def __init__(self, mode, allow_p2, allow_vision=True):
+        self.mode = mode
+        self.allow_p2 = allow_p2
+        self.allow_vision = allow_vision
+        self.lock = threading.Lock()
+        self.dirty = True
+
+    def set(self, mode):
+        if mode == "p2" and not self.allow_p2:
+            print("\n⚠ 「仅操作2P」已取消：物理手柄对游戏可见，1P 无法被拦截。")
+            print("  可用模式：F5 完全同步 / F6 2P跟随 / F7 仅操作1P / F9 视觉跟随")
+            return
+        if mode == "vision" and not self.allow_vision:
+            print("\n⚠ 视觉跟随不可用：缺少 mss / numpy / minimap_follow。")
+            print("  pip install mss numpy pillow")
+            return
+        with self.lock:
+            if self.mode != mode:
+                self.mode = mode
+                self.dirty = True
+                print("\n→ 切换到：%s" % MODE_LABEL[mode])
+
+    def get(self):
+        with self.lock:
+            return self.mode
+
+
+def start_hotkeys(state):
+    try:
+        from pynput import keyboard
+    except ImportError:
+        print("⚠ 未安装 pynput，热键不可用（pip install pynput）")
+        return None
+
+    KEYMAP = {
+        keyboard.Key.f5: "both",
+        keyboard.Key.f6: "follow",
+        keyboard.Key.f7: "p1",
+        keyboard.Key.f8: "p2",
+        keyboard.Key.f9: "vision",
+    }
+
+    def on_press(key):
+        m = KEYMAP.get(key)
+        if m:
+            state.set(m)
+
+    listener = keyboard.Listener(on_press=on_press)
+    listener.daemon = True
+    listener.start()
+    return listener
+
+
+# --------------------------------------------------------------------------- #
+# 模式
+# --------------------------------------------------------------------------- #
+def kill_stale_instances():
+    """启动前清掉旧的 poe2_dual_pad 进程。
+
+    为什么需要：脚本被强杀（关窗口/任务管理器）时，python 子进程可能存活，
+    虚拟手柄就一直挂在 XInput 里。下次再启动就会变成 2 个、3 个手柄，
+    游戏会认错玩家。这里主动清理，保证每次启动都是干净状态。
+    """
+    import subprocess
+    me = os.getpid()
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.CommandLine -like '*poe2_dual_pad.py*' -and $_.ProcessId -ne %d } | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        % me
+    )
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=20)
+        return True
+    except Exception:
+        return False
+
+
+def foreground_process_name():
+    """返回当前前台窗口的进程名（小写，不含 .exe 也可）。
+
+    用途：游戏不在前台时不要往虚拟手柄写任何东西，否则你切出去之后
+    2P 还在被推着走（表现为"抢控制"）。
+    """
+    try:
+        import ctypes
+        user32 = ctypes.WinDLL("user32.dll")
+        kernel32 = ctypes.WinDLL("kernel32.dll")
+        psapi = ctypes.WinDLL("psapi.dll")
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = ctypes.wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+        h = kernel32.OpenProcess(0x0410, False, pid.value)
+        if not h:
+            return ""
+        buf = ctypes.create_unicode_buffer(512)
+        psapi.GetModuleBaseNameW(h, None, buf, 512)
+        kernel32.CloseHandle(h)
+        return buf.value.lower()
+    except Exception:
+        return ""
+
+
+def mode_detect(xi):
+    name, _ = load_xinput()
+    print("XInput DLL: %s\n" % name)
+    slots = connected_slots(xi)
+    for i in range(4):
+        print("槽位 %d: %s" % (i, "已连接" if i in slots else "空"))
+    print()
+    if not slots:
+        print("✗ 没有手柄。检查连接/驱动。")
+        return 1
+    print("✓ 已连接槽位: %s" % slots)
+    return 0
+
+
+def mode_dry_run(xi):
+    slot = find_gamepad(xi)
+    if slot is None:
+        print("✗ 没有检测到手柄。")
+        return 1
+    print("读取槽位 %d（Ctrl+C 退出）\n" % slot)
+    try:
+        while True:
+            g = read_state(xi, slot)
+            if g is None:
+                print("手柄断开。")
+                return 1
+            sys.stdout.write("\r" + describe(g) + "  ")
+            sys.stdout.flush()
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        print("\n已退出。")
+        return 0
+
+
+def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofexile"):
+    try:
+        import vgamepad as vg
+    except ImportError:
+        print("✗ 缺少 vgamepad：pip install vgamepad")
+        return 1
+
+    before = connected_slots(xi)
+    if not before:
+        print("✗ 没有物理手柄。")
+        return 1
+
+    if n_pads == 1:
+        # 物理手柄可见：它自己是 1P，我们只控制 2P
+        phys_slot = before[0]
+        print("布局：物理手柄(槽位 %d) = 1P   /   虚拟手柄 = 2P" % phys_slot)
+        if len(before) > 1:
+            print("⚠ 启动前已存在多个手柄 %s，只用槽位 %d" % (before, phys_slot))
+            print("  这通常是上次强杀留下的虚拟手柄。若游戏里认错玩家，")
+            print("  请结束所有 python.exe 后重试，或重启 ViGEmBus 服务。")
+    else:
+        # 物理手柄应已隐藏：两个虚拟手柄分别当 1P / 2P
+        phys_slot = before[0]
+        print("布局：虚拟A = 1P / 虚拟B = 2P （物理手柄槽位 %d 应已被 HidHide 隐藏）"
+              % phys_slot)
+        print("⚠ 如果游戏里仍能看到物理手柄，说明没隐藏成功，1P 会被双重输入。")
+
+    btnmap = build_button_map(vg)
+    try:
+        vpads = [vg.VX360Gamepad() for _ in range(n_pads)]
+    except Exception as e:
+        print("✗ 创建虚拟手柄失败：%s" % e)
+        print("  检查 ViGEmBus：Get-Service ViGEmBus")
+        return 2
+
+    time.sleep(0.8)
+    after = connected_slots(xi)
+    print("✓ 虚拟手柄已创建，XInput 现有槽位: %s（共 %d 个）" % (after, len(after)))
+
+    allow_p2 = (n_pads == 2)
+    state = ModeState(start_mode, allow_p2)
+    sinks = []
+    if n_pads == 1:
+        sinks = [PadSink(vpads[0], btnmap, "2P")]
+    else:
+        sinks = [PadSink(vpads[0], btnmap, "1P"), PadSink(vpads[1], btnmap, "2P")]
+
+    # ---- 视觉跟随组件（按需初始化，失败不影响其他模式）----
+    vision = None
+    try:
+        import minimap_follow as MF
+        import mss
+        from PIL import Image as _Image
+        import numpy as _np
+
+        class VisionDriver:
+            def __init__(self):
+                self.sct = mss.MSS()
+                mon = self.sct.monitors[1]
+                self.w, self.h = mon["width"], mon["height"]
+                # 只抓小地图那一块，比抓整屏快约 5 倍
+                x0 = int(self.w * MF.REGION_X0)
+                y0 = 0
+                x1 = self.w
+                y1 = int(self.h * MF.REGION_Y1)
+                self.rect = {"left": x0, "top": y0,
+                             "width": x1 - x0, "height": y1 - y0}
+                # 抓到的帧本身就是区域，所以 locator 区域内偏移为 0
+                self.locator = MF.MinimapLocator(
+                    self.w, self.h, region=(0, 0, x1 - x0, y1 - y0))
+                self.ctrl = MF.FollowController()
+                self.stick = (0, 0)
+                self.last = None
+                self.last_t = 0.0
+                self.misses = 0
+                self.hits = 0
+                self.cost_ms = 0.0
+                self.log = None
+                if log_path:
+                    import csv
+                    self.log = open(log_path, "w", newline="", encoding="utf-8")
+                    self.csv = csv.writer(self.log)
+                    self.csv.writerow(["t", "p1x", "p1y", "p2x", "p2y",
+                                       "dx", "dy", "dist", "sx", "sy", "hit"])
+                    self.t0 = time.time()
+
+            def update(self):
+                t0 = time.time()
+                raw = self.sct.grab(self.rect)
+                # 零拷贝：直接按 BGRA 读，再切出 RGB（比走 PIL 快 5~8 倍）
+                hh, ww = raw.size[1], raw.size[0]
+                buf = _np.frombuffer(raw.bgra, dtype=_np.uint8)
+                frame = buf.reshape(hh, ww, 4)[:, :, 2::-1]
+                loc = self.locator.locate(frame)
+                v = self.locator.vector(loc)
+                self.cost_ms = (time.time() - t0) * 1000.0
+                if v is None:
+                    self.misses += 1
+                    if self.misses >= 3:
+                        self.ctrl.reset()
+                        self.stick = (0, 0)
+                    if self.log:
+                        self.csv.writerow([round(time.time() - self.t0, 3),
+                                           "", "", "", "", "", "", "", 0, 0, 0])
+                    return loc
+                self.hits += 1
+                self.misses = 0
+                self.stick = self.ctrl.update(*v)
+                self.last = loc
+                if self.log:
+                    dx, dy = v
+                    self.csv.writerow([round(time.time() - self.t0, 3),
+                                       round(loc["p1"][0], 1), round(loc["p1"][1], 1),
+                                       round(loc["p2"][0], 1), round(loc["p2"][1], 1),
+                                       round(dx, 1), round(dy, 1),
+                                       round(_math.hypot(dx, dy), 1),
+                                       self.stick[0], self.stick[1], 1])
+                return loc
+
+        vision = VisionDriver()
+        print("✓ 视觉跟随已就绪（屏幕 %dx%d）" % (vision.w, vision.h))
+    except Exception as e:
+        print("⚠ 视觉跟随不可用：%s" % e)
+        print("  缺少依赖时执行：pip install mss numpy pillow")
+
+    state.allow_vision = vision is not None
+    if start_mode == "vision" and vision is None:
+        state.mode = "both"
+        print("  启动模式回退为：完全同步")
+
+    # ---- 视觉放独立线程：截图+识别约 14ms，不能拖慢 125Hz 的手柄写入 ----
+    vthread = None
+    if vision is not None:
+        class VisionThread(threading.Thread):
+            def __init__(self, drv, interval):
+                super().__init__(daemon=True)
+                self.drv = drv
+                self.interval = interval
+                self.stop_evt = threading.Event()
+                self.stick = (0, 0)
+
+            def run(self):
+                drv = self.drv
+                while not self.stop_evt.is_set():
+                    t0 = time.time()
+                    try:
+                        drv.update()
+                        self.stick = drv.stick
+                    except Exception:
+                        self.stick = (0, 0)
+                    dt = self.interval - (time.time() - t0)
+                    if dt > 0:
+                        self.stop_evt.wait(dt)
+
+            def stop(self):
+                self.stop_evt.set()
+
+        vthread = VisionThread(vision, VISION_INTERVAL)
+        vthread.start()
+        print("✓ 视觉线程已启动（%dHz）" % int(1 / VISION_INTERVAL))
+
+    start_hotkeys(state)
+
+    print()
+    print("热键（游戏运行时也可用）：")
+    for m in MODE_ORDER:
+        mark = "" if (m != "p2" or allow_p2) else "   ← 当前布局不可用"
+        print("  %s  %s%s" % (MODE_KEYS[m], MODE_LABEL[m], mark))
+    print()
+    print("当前模式：%s" % MODE_LABEL[state.mode])
+    print("Ctrl+C 退出（退出时归零）。")
+    print()
+
+    frames = 0
+    last_print = 0.0
+    last_focus_t = 0.0
+    was_focused = True
+    try:
+        while True:
+            g = read_state(xi, phys_slot)
+            if g is None:
+                print("\n物理手柄断开，清零退出。")
+                break
+
+            mode = state.get()
+            p1_ch, p2_ch = ROUTING[mode]
+            now_f = time.time()
+
+            # ---- 前台守卫：游戏不在前台 → 全部输出零 ----
+            if now_f - last_focus_t >= 0.15:
+                fg = foreground_process_name()
+                focused = (focus_exe == "") or (focus_exe in fg) or (fg == "")
+                last_focus_t = now_f
+                if focused != was_focused:
+                    was_focused = focused
+                    if not focused:
+                        print("\n[暂停] 游戏不在前台（当前: %s），虚拟手柄已归零" % (fg or "未知"))
+                    else:
+                        print("\n[恢复] 游戏回到前台")
+            if not was_focused:
+                for s in sinks:
+                    s.apply_stick_only(0, 0)
+                    s.apply(g, "none")
+                time.sleep(0.008)
+                continue
+
+            if p2_ch == "vision":
+                if vthread is None:
+                    sinks[0].apply(g, "none")
+                else:
+                    sinks[0].apply_stick_only(*vthread.stick)
+            elif n_pads == 1:
+                # 物理 = 1P（不可控），只有虚拟 = 2P 需要写
+                sinks[0].apply(g, p2_ch)
+            else:
+                sinks[0].apply(g, p1_ch)
+                sinks[1].apply(g, p2_ch)
+
+            frames += 1
+            now = time.time()
+            if now - last_print >= 0.5:
+                if mode == "vision" and vthread is not None and vision.last:
+                    loc = vision.last
+                    line = ("[vision] 1P=(%4.0f,%4.0f) 2P=(%4.0f,%4.0f) 摇杆=(%+6d,%+6d) 命中%d/丢%d"
+                            % (loc["p1"][0], loc["p1"][1], loc["p2"][0], loc["p2"][1],
+                               vision.stick[0], vision.stick[1], vision.hits, vision.misses))
+                else:
+                    line = "[%s] %s" % (mode, describe(g))
+                sys.stdout.write("\r" + line + "   ")
+                sys.stdout.flush()
+                last_print = now
+            time.sleep(0.008)
+    except KeyboardInterrupt:
+        print("\n收到 Ctrl+C。")
+    finally:
+        if vthread is not None:
+            vthread.stop()
+        if vision is not None and getattr(vision, "log", None):
+            try:
+                vision.log.flush(); vision.log.close()
+                print("视觉日志已保存")
+            except Exception:
+                pass
+        for s in sinks:
+            s._neutral()
+        print("已归零，共转发 %d 帧。" % frames)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+def main():
+    ap = argparse.ArgumentParser(description="PoE2 单手柄双开")
+    ap.add_argument("--detect", action="store_true", help="只检测物理手柄")
+    ap.add_argument("--dry-run", action="store_true", help="读手柄但不建虚拟手柄")
+    ap.add_argument("--pads", type=int, choices=[1, 2], default=1,
+                    help="1=物理手柄对游戏可见时用(默认)；2=物理已隐藏时用")
+    ap.add_argument("--focus-exe", default="pathofexile",
+                    help="只有此前台进程运行时才输出手柄（默认 pathofexile，空字符串=不限制）")
+    ap.add_argument("--log-vision", action="store_true",
+                    help="把视觉跟随的每帧数据写成 CSV（诊断震荡用）")
+    ap.add_argument("--no-cleanup", action="store_true",
+                    help="启动时不清理旧的残留实例（默认会清理）")
+    ap.add_argument("--mode", choices=["both", "follow", "p1", "vision"], default="both",
+                    help="启动时的模式：both/follow/p1/vision(视觉跟随)")
+    args = ap.parse_args()
+
+    if not args.no_cleanup and not (args.detect or args.dry_run):
+        kill_stale_instances()
+        time.sleep(0.4)
+
+    name, xi = load_xinput()
+
+    if args.detect:
+        return mode_detect(xi)
+    if args.dry_run:
+        return mode_dry_run(xi)
+    log_path = None
+    if args.log_vision:
+        log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "vision_log_%s.csv" % time.strftime("%H%M%S"))
+    return mode_mirror(xi, args.pads, args.mode, log_path, args.focus_exe)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
