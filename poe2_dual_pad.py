@@ -72,6 +72,8 @@ MODE_KEYS = {
 #   F8 是 PoE2 自带的截图键，F12 是 Steam 截图，F5 常被浏览器/工具占用。
 #   组合键在游戏、系统、录屏工具里几乎都不会被抢。
 VK_TO_MODE = {49: "both", 50: "follow", 51: "p1", 52: "p2", 53: "vision"}
+# Ctrl+Alt+0 = 干净退出（比 Ctrl+C 好：不会弹 "Terminate batch job?" 提示）
+VK_QUIT = 48
 
 # 每个模式下 (P1 通道, P2 通道)
 #   full = 摇杆+扳机+全部按键
@@ -279,6 +281,15 @@ class ModeState:
         self.allowed_modes = allowed_modes  # None = 全部允许
         self.lock = threading.Lock()
         self.dirty = True
+        self._quit = False
+
+    def request_quit(self):
+        with self.lock:
+            self._quit = True
+
+    def quit_requested(self):
+        with self.lock:
+            return self._quit
 
     def set(self, mode):
         if self.allowed_modes is not None and mode not in self.allowed_modes:
@@ -321,6 +332,10 @@ def start_hotkeys(state):
         if not (ctrl and alt):
             return
         vk = getattr(key, "vk", None)
+        if vk == VK_QUIT:
+            print("\n→ 收到退出指令（Ctrl+Alt+0），正在清理…")
+            state.request_quit()
+            return
         mode = VK_TO_MODE.get(vk)
         if mode:
             state.set(mode)
@@ -408,12 +423,22 @@ def ensure_hidhide_cloak():
     ⚠ 如果 HidHide 配置客户端(GUI)开着，它会独占 \\.\HidHide 驱动，
        CLI 会报「拒绝访问」。这种情况下返回 False，但不影响其它功能。
     """
+    return set_hidhide_cloak(True)
+
+
+def set_hidhide_cloak(on=True):
+    """开关 HidHide 隐藏。on=False 时其它游戏就能重新看到手柄。
+
+    ⚠ HidHide 的隐藏是【全局】的：开启后除了白名单应用，所有程序都看不到被隐藏的手柄。
+      所以本工具退出时必须关掉它，否则你玩别的游戏会找不到手柄。
+    """
     import subprocess
+    flag = "--cloak-on" if on else "--cloak-off"
     for p in HIDHIDE_CLI_PATHS:
         if not os.path.isfile(p):
             continue
         try:
-            r = subprocess.run([p, "--cloak-on"], timeout=10,
+            r = subprocess.run([p, flag], timeout=10,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return r.returncode == 0
         except Exception:
@@ -712,7 +737,7 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
         print("  %s  %s%s" % (MODE_KEYS[m], MODE_LABEL[m], mark))
     print()
     print("当前模式：%s" % MODE_LABEL[state.mode])
-    print("Ctrl+C 退出（退出时归零）。")
+    print("Ctrl+Alt+0 退出（推荐，会关闭 HidHide 并归零）　Ctrl+C 也可以")
     print()
 
     frames = 0
@@ -724,6 +749,10 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
             g = read_state(xi, phys_slot)
             if g is None:
                 print("\n物理手柄断开，清零退出。")
+                break
+
+            if state.quit_requested():
+                print("\n退出中…")
                 break
 
             mode = state.get()
@@ -796,6 +825,13 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
                 pass
         for s in sinks:
             s._neutral()
+        # ⚠ 记得关掉 HidHide 隐藏，否则其它游戏会看不到手柄
+        if n_pads == 2:
+            if set_hidhide_cloak(False):
+                print("✓ 已关闭 HidHide 隐藏 —— 其它游戏现在能正常识别手柄")
+            else:
+                print("⚠ 关闭 HidHide 失败，其它游戏可能看不到手柄。")
+                print("  请双击运行：恢复手柄.bat")
         print("已归零，共转发 %d 帧。" % frames)
     return 0
 
