@@ -187,6 +187,7 @@ class PadSink:
         self.prev_buttons = 0
         self.channel = None
         self.frames = 0
+        self.last_sig = None
 
     def _neutral(self):
         """完全归零。"""
@@ -196,6 +197,7 @@ class PadSink:
         except Exception:
             pass
         self.prev_buttons = 0
+        self.last_sig = None
 
     def apply(self, g, channel):
         if channel == "vision":
@@ -211,23 +213,27 @@ class PadSink:
         if channel == "none":
             return
 
-        # 摇杆
-        self.pad.left_joystick(x_value=g.sThumbLX, y_value=g.sThumbLY)
+        # 先算出「本帧真正要发出去的状态」，再做变化检测
         if channel == "move":
-            if MOVE_INCLUDE_RIGHT_STICK:
-                self.pad.right_joystick(x_value=g.sThumbRX, y_value=g.sThumbRY)
-            else:
-                self.pad.right_joystick(x_value=0, y_value=0)
-            self.pad.left_trigger(value=0)
-            self.pad.right_trigger(value=0)
-            # 只转发方向键（若开启），其余按键一律松开
+            sr = ((g.sThumbRX, g.sThumbRY) if MOVE_INCLUDE_RIGHT_STICK else (0, 0))
+            lt = rt = 0
             allowed = DPAD_MASK if MOVE_INCLUDE_DPAD else 0
             target = g.wButtons & allowed
         else:  # full
-            self.pad.right_joystick(x_value=g.sThumbRX, y_value=g.sThumbRY)
-            self.pad.left_trigger(value=g.bLeftTrigger)
-            self.pad.right_trigger(value=g.bRightTrigger)
+            sr = (g.sThumbRX, g.sThumbRY)
+            lt, rt = g.bLeftTrigger, g.bRightTrigger
             target = g.wButtons
+
+        # ⚠ 状态没变就跳过 write —— 静置时能省掉 100% 的 ViGEm 调用
+        sig = (g.sThumbLX, g.sThumbLY, sr[0], sr[1], lt, rt, target)
+        if sig == self.last_sig:
+            return
+        self.last_sig = sig
+
+        self.pad.left_joystick(x_value=g.sThumbLX, y_value=g.sThumbLY)
+        self.pad.right_joystick(x_value=sr[0], y_value=sr[1])
+        self.pad.left_trigger(value=lt)
+        self.pad.right_trigger(value=rt)
 
         changed = target ^ self.prev_buttons
         for bit, vgbtn in self.btnmap.items():
@@ -245,6 +251,10 @@ class PadSink:
         if self.channel != "vision":
             self._neutral()
             self.channel = "vision"
+        sig = (int(sx), int(sy))
+        if sig == self.last_sig:
+            return
+        self.last_sig = sig
         self.pad.left_joystick(x_value=int(sx), y_value=int(sy))
         self.pad.right_joystick(x_value=0, y_value=0)
         self.pad.left_trigger(value=0)
@@ -277,7 +287,7 @@ class ModeState:
             return
         if mode == "p2" and not self.allow_p2:
             print("\n⚠ 「仅操作2P」已取消：物理手柄对游戏可见，1P 无法被拦截。")
-            print("  可用模式：F5 完全同步 / F6 2P跟随 / F7 仅操作1P / F9 视觉跟随")
+            print("  可用模式：Ctrl+Alt+1 同步 / +2 跟随 / +3 仅1P / +5 视觉跟随")
             return
         if mode == "vision" and not self.allow_vision:
             print("\n⚠ 视觉跟随不可用：缺少 mss / numpy / minimap_follow。")
@@ -381,6 +391,36 @@ def foreground_process_name():
         return ""
 
 
+HIDHIDE_CLI_PATHS = [
+    r"F:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe",
+    r"C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe",
+    r"C:\Program Files\Nefarius Software Solutions\HidHide\HidHideCLI.exe",
+    r"D:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe",
+]
+
+
+def ensure_hidhide_cloak():
+    r"""确保 HidHide 处于「隐藏生效」状态。
+
+    HidHideCLI.exe 不需要管理员权限，所以脚本可以自己保证这一点，
+    用户不用每次手动打开 HidHide 配置客户端。
+
+    ⚠ 如果 HidHide 配置客户端(GUI)开着，它会独占 \\.\HidHide 驱动，
+       CLI 会报「拒绝访问」。这种情况下返回 False，但不影响其它功能。
+    """
+    import subprocess
+    for p in HIDHIDE_CLI_PATHS:
+        if not os.path.isfile(p):
+            continue
+        try:
+            r = subprocess.run([p, "--cloak-on"], timeout=10,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return r.returncode == 0
+        except Exception:
+            return False
+    return False
+
+
 def mode_detect(xi):
     name, _ = load_xinput()
     print("XInput DLL: %s\n" % name)
@@ -416,7 +456,7 @@ def mode_dry_run(xi):
 
 
 def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofexile",
-                explicit_slot=None, swap=False):
+                explicit_slot=None, swap=False, poll_interval=0.004):
     try:
         import vgamepad as vg
     except ImportError:
@@ -472,6 +512,14 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
                 return 1
             print("布局：虚拟A = 1P / 虚拟B = 2P （物理在槽位 %d）" % phys_slot)
             print("⚠ 若游戏里仍能看到物理手柄，1P 会被双重输入。")
+
+    # 双虚拟手柄布局需要物理手柄对游戏隐藏 —— 自动确保 HidHide 开着
+    if n_pads == 2:
+        if ensure_hidhide_cloak():
+            print("✓ HidHide 隐藏已确保开启（不用手动开 GUI）")
+        else:
+            print("⚠ 无法自动开启 HidHide（GUI 可能开着，或未安装）。")
+            print("  请关闭 HidHide 配置客户端，或在它里面确认 Enable device hiding 已打开。")
 
     btnmap = build_button_map(vg)
     try:
@@ -697,7 +745,7 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
                 for s in sinks:
                     s.apply_stick_only(0, 0)
                     s.apply(g, "none")
-                time.sleep(0.008)
+                time.sleep(poll_interval)
                 continue
 
             if p2_ch == "vision":
@@ -734,7 +782,7 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
                 sys.stdout.write("\r" + line + "   ")
                 sys.stdout.flush()
                 last_print = now
-            time.sleep(0.008)
+            time.sleep(poll_interval)
     except KeyboardInterrupt:
         print("\n收到 Ctrl+C。")
     finally:
@@ -757,6 +805,8 @@ def main():
     ap = argparse.ArgumentParser(description="PoE2 单手柄双开")
     ap.add_argument("--detect", action="store_true", help="只检测物理手柄")
     ap.add_argument("--dry-run", action="store_true", help="读手柄但不建虚拟手柄")
+    ap.add_argument("--interval", type=float, default=0.004,
+                    help="轮询间隔秒，默认 0.004（250Hz）。越小越跟手，CPU 略高")
     ap.add_argument("--swap", action="store_true",
                     help="交换布局：虚拟手柄当1P(脚本控)，物理手柄当2P(你控)。启动时需先断开手柄")
     ap.add_argument("--slot", type=int, choices=[0, 1, 2, 3], default=None,
@@ -787,7 +837,8 @@ def main():
     if args.log_vision:
         log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "vision_log_%s.csv" % time.strftime("%H%M%S"))
-    return mode_mirror(xi, args.pads, args.mode, log_path, args.focus_exe, args.slot, args.swap)
+    return mode_mirror(xi, args.pads, args.mode, log_path, args.focus_exe, args.slot,
+                       args.swap, args.interval)
 
 
 if __name__ == "__main__":
