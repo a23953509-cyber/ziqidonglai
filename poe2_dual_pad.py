@@ -60,7 +60,18 @@ MODE_LABEL = {
     "p2": "仅操作 2P（1P 静止）",
     "vision": "视觉跟随（2P 看小地图自动追 1P）",
 }
-MODE_KEYS = {"both": "F5", "follow": "F6", "p1": "F7", "p2": "F8", "vision": "F9"}
+MODE_KEYS = {
+    "both": "Ctrl+Alt+1",
+    "follow": "Ctrl+Alt+2",
+    "p1": "Ctrl+Alt+3",
+    "p2": "Ctrl+Alt+4",
+    "vision": "Ctrl+Alt+5",
+}
+
+# 键码 → 模式。用 Ctrl+Alt+数字 而不是 F 键：
+#   F8 是 PoE2 自带的截图键，F12 是 Steam 截图，F5 常被浏览器/工具占用。
+#   组合键在游戏、系统、录屏工具里几乎都不会被抢。
+VK_TO_MODE = {49: "both", 50: "follow", 51: "p1", 52: "p2", 53: "vision"}
 
 # 每个模式下 (P1 通道, P2 通道)
 #   full = 摇杆+扳机+全部按键
@@ -251,14 +262,19 @@ class PadSink:
 # 模式管理
 # --------------------------------------------------------------------------- #
 class ModeState:
-    def __init__(self, mode, allow_p2, allow_vision=True):
+    def __init__(self, mode, allow_p2, allow_vision=True, allowed_modes=None):
         self.mode = mode
         self.allow_p2 = allow_p2
         self.allow_vision = allow_vision
+        self.allowed_modes = allowed_modes  # None = 全部允许
         self.lock = threading.Lock()
         self.dirty = True
 
     def set(self, mode):
+        if self.allowed_modes is not None and mode not in self.allowed_modes:
+            print("\n⚠ 交换布局下只有这两个模式有意义：")
+            print("  Ctrl+Alt+1  两个一起动    Ctrl+Alt+4  只动 2P")
+            return
         if mode == "p2" and not self.allow_p2:
             print("\n⚠ 「仅操作2P」已取消：物理手柄对游戏可见，1P 无法被拦截。")
             print("  可用模式：F5 完全同步 / F6 2P跟随 / F7 仅操作1P / F9 视觉跟随")
@@ -285,20 +301,24 @@ def start_hotkeys(state):
         print("⚠ 未安装 pynput，热键不可用（pip install pynput）")
         return None
 
-    KEYMAP = {
-        keyboard.Key.f5: "both",
-        keyboard.Key.f6: "follow",
-        keyboard.Key.f7: "p1",
-        keyboard.Key.f8: "p2",
-        keyboard.Key.f9: "vision",
-    }
+    # Ctrl+Alt+1..5 —— 按住 Ctrl 和 Alt 再按数字键切换模式
+    pressed = set()
 
     def on_press(key):
-        m = KEYMAP.get(key)
-        if m:
-            state.set(m)
+        pressed.add(key)
+        ctrl = (keyboard.Key.ctrl_l in pressed) or (keyboard.Key.ctrl_r in pressed)
+        alt = (keyboard.Key.alt_l in pressed) or (keyboard.Key.alt_r in pressed)
+        if not (ctrl and alt):
+            return
+        vk = getattr(key, "vk", None)
+        mode = VK_TO_MODE.get(vk)
+        if mode:
+            state.set(mode)
 
-    listener = keyboard.Listener(on_press=on_press)
+    def on_release(key):
+        pressed.discard(key)
+
+    listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     listener.daemon = True
     listener.start()
     return listener
@@ -395,7 +415,8 @@ def mode_dry_run(xi):
         return 0
 
 
-def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofexile"):
+def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofexile",
+                explicit_slot=None, swap=False):
     try:
         import vgamepad as vg
     except ImportError:
@@ -403,24 +424,54 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
         return 1
 
     before = connected_slots(xi)
-    if not before:
-        print("✗ 没有物理手柄。")
-        return 1
+    waiting = False
+    virtual_is_p1 = bool(swap)
 
-    if n_pads == 1:
-        # 物理手柄可见：它自己是 1P，我们只控制 2P
-        phys_slot = before[0]
+    if swap:
+        # ---- 交换布局 ----
+        # 虚拟手柄当 1P（脚本可控），物理手柄当 2P（你直接操作）。
+        # 好处：「只操作 2P」变成免费 —— 把虚拟 1P 输出零即可。
+        # 前提：启动时物理手柄必须断开，否则虚拟手柄抢不到 1P 的位置。
+        n_pads = 1
+        if before:
+            print("⚠ 交换布局要求启动时【物理手柄已断开】，但现在检测到槽位 %s。" % before)
+            print("  请先长按西瓜键关掉手柄，再重新运行本脚本。")
+            print("  （否则虚拟手柄抢不到 1P 的位置，交换会失败）")
+            return 1
+        waiting = True
+        print("=" * 64)
+        print(" 交换布局：虚拟手柄 = 1P（脚本控制） / 物理手柄 = 2P（你控制）")
+        print("=" * 64)
+        print("✓ 启动时没有手柄连接，虚拟手柄将抢占 1P 的位置。")
+    elif n_pads == 1:
+        if not before:
+            print("✗ 没有物理手柄。先唤醒手柄，或用 --dry-run 确认能读到。")
+            return 1
+        phys_slot = explicit_slot if explicit_slot is not None else before[0]
+        if phys_slot not in before:
+            print("✗ 槽位 %d 当前没有设备。已连接: %s" % (phys_slot, before))
+            return 1
         print("布局：物理手柄(槽位 %d) = 1P   /   虚拟手柄 = 2P" % phys_slot)
         if len(before) > 1:
             print("⚠ 启动前已存在多个手柄 %s，只用槽位 %d" % (before, phys_slot))
             print("  这通常是上次强杀留下的虚拟手柄。若游戏里认错玩家，")
             print("  请结束所有 python.exe 后重试，或重启 ViGEmBus 服务。")
     else:
-        # 物理手柄应已隐藏：两个虚拟手柄分别当 1P / 2P
-        phys_slot = before[0]
-        print("布局：虚拟A = 1P / 虚拟B = 2P （物理手柄槽位 %d 应已被 HidHide 隐藏）"
-              % phys_slot)
-        print("⚠ 如果游戏里仍能看到物理手柄，说明没隐藏成功，1P 会被双重输入。")
+        # 双虚拟手柄布局：两个虚拟手柄抢最低的两个槽位，物理手柄被挤到后面。
+        # 若 --slot 指定的槽位当前还没有设备，就先建虚拟手柄再等它出现。
+        if explicit_slot is not None and explicit_slot not in before:
+            waiting = True
+            phys_slot = explicit_slot
+            print("布局（等待式）：先创建 2 个虚拟手柄占住槽位 0/1，")
+            print("               物理手柄预期落到槽位 %d，脚本会等它出现。" % phys_slot)
+        else:
+            phys_slot = explicit_slot if explicit_slot is not None else (
+                before[0] if before else None)
+            if phys_slot is None:
+                print("✗ 没有物理手柄，也没指定 --slot。")
+                return 1
+            print("布局：虚拟A = 1P / 虚拟B = 2P （物理在槽位 %d）" % phys_slot)
+            print("⚠ 若游戏里仍能看到物理手柄，1P 会被双重输入。")
 
     btnmap = build_button_map(vg)
     try:
@@ -434,8 +485,53 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
     after = connected_slots(xi)
     print("✓ 虚拟手柄已创建，XInput 现有槽位: %s（共 %d 个）" % (after, len(after)))
 
-    allow_p2 = (n_pads == 2)
-    state = ModeState(start_mode, allow_p2)
+    # 等待式布局：虚拟手柄已占好位置，现在等物理手柄落到指定槽位
+    if swap:
+        vset = set(connected_slots(xi))
+        print()
+        print("👉 现在打开物理手柄 —— 它会加入当 2P（最多等 90 秒）")
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            now_s = connected_slots(xi)
+            extra = [s for s in now_s if s not in vset]
+            if extra:
+                phys_slot = extra[0]
+                break
+            time.sleep(1)
+        else:
+            print("✗ 等待超时：没检测到物理手柄。请确认手柄已开机/配对。")
+            print("  当前槽位: %s" % connected_slots(xi))
+            return 3
+        print("✓ 物理手柄已出现在槽位 %d" % phys_slot)
+        print("  虚拟手柄(1P) 在槽位 %s    物理手柄(2P) 在槽位 %d"
+              % (sorted(vset), phys_slot))
+        print()
+        print("游戏里这样操作：")
+        print("  · 用虚拟手柄选角色、进图 —— 它成为 1P")
+        print("  · 用物理手柄按键加入 —— 它成为 2P")
+        print("  · 之后 Ctrl+Alt+1 两个一起动，Ctrl+Alt+4 只动 2P")
+    elif waiting:
+        print()
+        print("👉 现在请打开 / 唤醒物理手柄 —— 它会落到槽位 %d（最多等 90 秒）"
+              % phys_slot)
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if phys_slot in connected_slots(xi):
+                break
+            time.sleep(1)
+        else:
+            print("✗ 等待超时：槽位 %d 一直没有设备。" % phys_slot)
+            print("  当前槽位: %s   请检查手柄是否已开机/配对。" % connected_slots(xi))
+            return 3
+        now_slots = connected_slots(xi)
+        vslots = [s for s in now_slots if s != phys_slot]
+        print("✓ 物理手柄已出现在槽位 %d" % phys_slot)
+        print("  最终布局：虚拟手柄在槽位 %s（游戏看到的就是这两个）" % vslots)
+        print("           物理手柄在槽位 %d（若游戏只读 0/1，它就看不到）" % phys_slot)
+
+    allow_p2 = (n_pads == 2) or swap
+    state = ModeState(start_mode, allow_p2,
+                      allowed_modes=(["both", "p2"] if swap else None))
     sinks = []
     if n_pads == 1:
         sinks = [PadSink(vpads[0], btnmap, "2P")]
@@ -520,6 +616,9 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
         print("⚠ 视觉跟随不可用：%s" % e)
         print("  缺少依赖时执行：pip install mss numpy pillow")
 
+    if swap and state.mode not in ("both", "p2"):
+        print("交换布局下启动模式改为「完全同步」。")
+        state.mode = "both"
     state.allow_vision = vision is not None
     if start_mode == "vision" and vision is None:
         state.mode = "both"
@@ -602,13 +701,22 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
                 continue
 
             if p2_ch == "vision":
-                if vthread is None:
-                    sinks[0].apply(g, "none")
+                # 视觉通道只驱动 2P；1P 照常跟随物理手柄
+                if n_pads == 1:
+                    if vthread is None:
+                        sinks[0].apply(g, "none")
+                    else:
+                        sinks[0].apply_stick_only(*vthread.stick)
                 else:
-                    sinks[0].apply_stick_only(*vthread.stick)
+                    sinks[0].apply(g, p1_ch)
+                    if vthread is None:
+                        sinks[1].apply(g, "none")
+                    else:
+                        sinks[1].apply_stick_only(*vthread.stick)
             elif n_pads == 1:
-                # 物理 = 1P（不可控），只有虚拟 = 2P 需要写
-                sinks[0].apply(g, p2_ch)
+                # 普通布局：物理 = 1P（不可控），虚拟 = 2P
+                # 交换布局：虚拟 = 1P（可控），物理 = 2P
+                sinks[0].apply(g, p1_ch if virtual_is_p1 else p2_ch)
             else:
                 sinks[0].apply(g, p1_ch)
                 sinks[1].apply(g, p2_ch)
@@ -649,6 +757,10 @@ def main():
     ap = argparse.ArgumentParser(description="PoE2 单手柄双开")
     ap.add_argument("--detect", action="store_true", help="只检测物理手柄")
     ap.add_argument("--dry-run", action="store_true", help="读手柄但不建虚拟手柄")
+    ap.add_argument("--swap", action="store_true",
+                    help="交换布局：虚拟手柄当1P(脚本控)，物理手柄当2P(你控)。启动时需先断开手柄")
+    ap.add_argument("--slot", type=int, choices=[0, 1, 2, 3], default=None,
+                    help="手动指定物理手柄槽位；配合 --pads 2 时会先建虚拟手柄再等它出现")
     ap.add_argument("--pads", type=int, choices=[1, 2], default=1,
                     help="1=物理手柄对游戏可见时用(默认)；2=物理已隐藏时用")
     ap.add_argument("--focus-exe", default="pathofexile",
@@ -675,7 +787,7 @@ def main():
     if args.log_vision:
         log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "vision_log_%s.csv" % time.strftime("%H%M%S"))
-    return mode_mirror(xi, args.pads, args.mode, log_path, args.focus_exe)
+    return mode_mirror(xi, args.pads, args.mode, log_path, args.focus_exe, args.slot, args.swap)
 
 
 if __name__ == "__main__":

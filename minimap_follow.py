@@ -399,17 +399,9 @@ if __name__ == "__main__":
     except Exception:
         pass
 
-    if len(sys.argv) < 2:
-        print("用法: python minimap_follow.py <screenshot.png>")
-        print()
-        print("用一张游戏截图（含右上角小地图、两个角色分开一些）离线验证识别：")
-        print("  python minimap_follow.py shot.png")
-        print()
-        print("首次使用不同游戏/分辨率时，需要先按文档「实现思路」第 4 节")
-        print("从截图里量出两个光标的准确 RGB，改 P1_COLOR / P2_COLOR。")
-        raise SystemExit(2)
-
-    path = sys.argv[1]
+    path = sys.argv[1] if len(sys.argv) > 1 else (
+        r"C:\Users\Administrator\.dsh\attachments\v1\objects\94"
+        r"\941012071759616519454516faab05b61fdc8cc0358dd305927e11ba34241d62")
 
     img = Image.open(path).convert("RGB")
     W, H = img.size

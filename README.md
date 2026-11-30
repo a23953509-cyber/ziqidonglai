@@ -1,4 +1,4 @@
-# poe2-dual-pad
+﻿# poe2-dual-pad
 
 用一个手柄同时控制两个角色 —— 把物理手柄的输入镜像到虚拟手柄，让支持同屏双人的游戏以为有两个玩家。
 
@@ -23,10 +23,13 @@
 
 | 热键 | 模式 | 玩家 1 | 玩家 2 |
 |---|---|---|---|
-| **F5** | 完全同步 | 全部操作 | 全部操作 |
-| **F6** | 2P 跟随 | 全部操作 | 只转发左摇杆（跟着走，不放技能、不喝药） |
-| **F7** | 仅操作 1P | 全部操作 | 完全静止 |
-| **F9** | 视觉跟随 | 全部操作 | **读小地图自动追 1P** |
+| **Ctrl+Alt+1** | 完全同步 | 全部操作 | 全部操作 |
+| **Ctrl+Alt+2** | 2P 跟随 | 全部操作 | 只转发左摇杆（跟着走，不放技能、不喝药） |
+| **Ctrl+Alt+3** | 仅操作 1P | 全部操作 | 完全静止 |
+| **Ctrl+Alt+4** | 仅操作 2P | 完全静止 | 全部操作（**需要交换布局**，见下） |
+| **Ctrl+Alt+5** | 视觉跟随 | 全部操作 | **读小地图自动追 1P** |
+
+> 用组合键而不是 F 键：F8 是《流放之路 2》自带的截图键，F12 是 Steam 截图，F5 常被浏览器占用。
 
 **视觉跟随**：周期性截取右上角小地图，按颜色找出两个玩家光标，算出「2P → 1P」的方向向量，转成左摇杆输出。实测 20 Hz 刷新、单帧 ~14 ms、端到端延迟约 60 ms。
 
@@ -35,6 +38,38 @@
 - **只找到一个光标 → 不输出**（宁可不走，也不瞎跑）
 - **游戏不在前台 → 全部归零**（切出去之后角色不会继续跑）
 
+## 交换布局：单独操作 2P
+
+物理手柄永远绑定一个玩家，所以「只操作另一个」原则上做不到 —— 除非**把两个玩家的身份对调**：
+
+```
+常规布局    虚拟手柄 = 2P（脚本控）    物理手柄 = 1P（你控，拦不住）
+交换布局    虚拟手柄 = 1P（脚本控）    物理手柄 = 2P（你控）
+```
+
+交换之后，「只操作 2P」变成「把虚拟 1P 输出零」，不需要任何隐藏驱动。
+
+### 步骤
+
+```
+1. 先把物理手柄关掉（长按 Xbox 键）
+2. python poe2_dual_pad.py --swap
+   → 虚拟手柄抢下 1P 的位置
+   → 提示后再打开物理手柄，它成为 2P
+3. 【重启游戏】 ← 关键：PoE2 只在会话开始时分配 1P/2P
+4. 之后 Ctrl+Alt+4 就只动 2P（移动 / 换装备 / 点天赋都行）
+```
+
+**不重启游戏的话，1P/2P 身份不会重新分配，测出来的结果是错的。**
+
+### 代价
+
+交换布局下 `Ctrl+Alt+2`（2P 跟随）和 `Ctrl+Alt+3`（仅操作 1P）不再可用 —— 物理手柄那一侧永远拦不住。两种布局按需二选一：
+
+| 你更需要 | 用哪种布局 |
+|---|---|
+| 2P 跟着跑但不乱放技能 / 偶尔冻结 2P | 常规布局（默认） |
+| 单独操作 2P（移动、换装备、点天赋） | 交换布局（`--swap`） |
 ## 环境要求
 
 | 组件 | 说明 |
@@ -163,7 +198,7 @@ MIT —— 见 [LICENSE](LICENSE)
 
 A Windows tool that mirrors one physical XInput gamepad onto a virtual one (via ViGEmBus) so a local co-op game sees two players. Built for Path of Exile 2.
 
-**Features:** four modes (full sync / follow / player-1 only / vision-follow), hot-switchable at runtime with F5–F7, F9. Vision-follow locates both players on the minimap by colour, computes the direction vector, and drives the virtual stick — about 60 ms end-to-end latency.
+**Features:** five modes (full sync / follow / player-1 only / player-2 only / vision-follow), hot-switchable at runtime with `Ctrl+Alt+1`–`Ctrl+Alt+5`. Vision-follow locates both players on the minimap by colour, computes the direction vector, and drives the virtual stick — about 60 ms end-to-end latency.
 
 **Requires:** Windows 10/11, Python 3.10+, the ViGEmBus driver (admin install + reboot), `pip install vgamepad mss numpy scipy pynput pillow`.
 
