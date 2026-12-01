@@ -61,17 +61,17 @@ MODE_LABEL = {
     "vision": "视觉跟随（2P 看小地图自动追 1P）",
 }
 MODE_KEYS = {
-    "both": "Ctrl+Alt+1",
-    "follow": "Ctrl+Alt+2",
-    "p1": "Ctrl+Alt+3",
-    "p2": "Ctrl+Alt+4",
-    "vision": "Ctrl+Alt+5",
+    "both": "F2",
+    "follow": "F3",
+    "p1": "F4",
+    "p2": "F5",
+    "vision": "F6",
 }
 
 # 键码 → 模式。用 Ctrl+Alt+数字 而不是 F 键：
 #   F8 是 PoE2 自带的截图键，F12 是 Steam 截图，F5 常被浏览器/工具占用。
 #   组合键在游戏、系统、录屏工具里几乎都不会被抢。
-VK_TO_MODE = {49: "both", 50: "follow", 51: "p1", 52: "p2", 53: "vision"}
+VK_TO_MODE = {113: "both", 114: "follow", 115: "p1", 116: "p2", 117: "vision"}
 # Ctrl+Alt+0 = 干净退出（比 Ctrl+C 好：不会弹 "Terminate batch job?" 提示）
 VK_QUIT = 48
 
@@ -322,20 +322,23 @@ def start_hotkeys(state):
         print("⚠ 未安装 pynput，热键不可用（pip install pynput）")
         return None
 
-    # Ctrl+Alt+1..5 —— 按住 Ctrl 和 Alt 再按数字键切换模式
+    # F2~F6 直接切换模式（不用按组合键）；Ctrl+Alt+0 退出
     pressed = set()
 
     def on_press(key):
         pressed.add(key)
-        ctrl = (keyboard.Key.ctrl_l in pressed) or (keyboard.Key.ctrl_r in pressed)
-        alt = (keyboard.Key.alt_l in pressed) or (keyboard.Key.alt_r in pressed)
-        if not (ctrl and alt):
-            return
         vk = getattr(key, "vk", None)
+
+        # 退出：Ctrl+Alt+0
         if vk == VK_QUIT:
-            print("\n→ 收到退出指令（Ctrl+Alt+0），正在清理…")
-            state.request_quit()
+            ctrl = (keyboard.Key.ctrl_l in pressed) or (keyboard.Key.ctrl_r in pressed)
+            alt = (keyboard.Key.alt_l in pressed) or (keyboard.Key.alt_r in pressed)
+            if ctrl and alt:
+                print("\n→ 收到退出指令（Ctrl+Alt+0），正在清理…")
+                state.request_quit()
             return
+
+        # 模式切换：F2~F6
         mode = VK_TO_MODE.get(vk)
         if mode:
             state.set(mode)
@@ -412,6 +415,23 @@ HIDHIDE_CLI_PATHS = [
     r"C:\Program Files\Nefarius Software Solutions\HidHide\HidHideCLI.exe",
     r"D:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe",
 ]
+
+
+def poe2_running(exe_name="PathOfExile.exe"):
+    """检测游戏是否已经在运行。
+
+    ⚠ 为什么重要：HidHide 的隐藏只对【新打开的】设备句柄生效。
+      如果游戏在隐藏开启前就启动了，它仍持有物理手柄的句柄，
+      「只操作 1P / 只操作 2P」都会失效 —— 必须重启游戏。
+    """
+    import subprocess
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + exe_name, "/NH"],
+                             capture_output=True, text=True, timeout=10,
+                             errors="ignore").stdout
+        return exe_name.lower() in (out or "").lower()
+    except Exception:
+        return False
 
 
 def ensure_hidhide_cloak():
@@ -545,6 +565,18 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
         else:
             print("⚠ 无法自动开启 HidHide（GUI 可能开着，或未安装）。")
             print("  请关闭 HidHide 配置客户端，或在它里面确认 Enable device hiding 已打开。")
+        if poe2_running():
+            print()
+            print("╔══════════════════════════════════════════════════════════════╗")
+            print("║  ⚠  游戏已经在运行，隐藏对它是无效的！                      ║")
+            print("╠══════════════════════════════════════════════════════════════╣")
+            print("║  HidHide 只对【新打开】的设备句柄生效。                     ║")
+            print("║  游戏在你点启动之前就开着的话，它仍抓得到物理手柄，         ║")
+            print("║  『只操作 1P』『只操作 2P』都会失效，角色行为也会错乱。     ║")
+            print("║                                                              ║")
+            print("║  → 请现在【完全退出游戏】再重新启动，然后才测模式。         ║")
+            print("╚══════════════════════════════════════════════════════════════╝")
+            print()
 
     btnmap = build_button_map(vg)
     try:
@@ -737,7 +769,7 @@ def mode_mirror(xi, n_pads, start_mode="both", log_path=None, focus_exe="pathofe
         print("  %s  %s%s" % (MODE_KEYS[m], MODE_LABEL[m], mark))
     print()
     print("当前模式：%s" % MODE_LABEL[state.mode])
-    print("Ctrl+Alt+0 退出（推荐，会关闭 HidHide 并归零）　Ctrl+C 也可以")
+    print("F2~F6 切换模式　　Ctrl+Alt+0 退出（推荐，会关闭 HidHide 并归零）")
     print()
 
     frames = 0
