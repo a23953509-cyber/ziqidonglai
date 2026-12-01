@@ -322,12 +322,42 @@ def start_hotkeys(state):
         print("⚠ 未安装 pynput，热键不可用（pip install pynput）")
         return None
 
-    # F2~F6 直接切换模式（不用按组合键）；Ctrl+Alt+0 退出
+    # F2~F6 直接切换模式（不用组合键）；Ctrl+Alt+0 退出
+    #
+    # ⚠ 注意：pynput 把 F 键给的是 Key.f2 这种枚举成员，
+    #   它【没有】.vk 属性（.vk 在 .value.vk 里）。
+    #   所以必须用 Key 对象直接查表，不能靠 getattr(key, "vk")。
+    KEYMAP = {
+        keyboard.Key.f2: "both",
+        keyboard.Key.f3: "follow",
+        keyboard.Key.f4: "p1",
+        keyboard.Key.f5: "p2",
+        keyboard.Key.f6: "vision",
+    }
     pressed = set()
+
+    def _vk_of(key):
+        vk = getattr(key, "vk", None)
+        if vk is None:
+            vk = getattr(getattr(key, "value", None), "vk", None)
+        return vk
 
     def on_press(key):
         pressed.add(key)
-        vk = getattr(key, "vk", None)
+
+        # 模式切换：F2~F6（按 Key 对象匹配）
+        mode = KEYMAP.get(key)
+        if mode:
+            state.set(mode)
+            return
+
+        # 兜底：万一是带 vk 的 KeyCode，也认
+        vk = _vk_of(key)
+        if vk is not None and vk != VK_QUIT:
+            mode = VK_TO_MODE.get(vk)
+            if mode:
+                state.set(mode)
+                return
 
         # 退出：Ctrl+Alt+0
         if vk == VK_QUIT:
@@ -336,12 +366,6 @@ def start_hotkeys(state):
             if ctrl and alt:
                 print("\n→ 收到退出指令（Ctrl+Alt+0），正在清理…")
                 state.request_quit()
-            return
-
-        # 模式切换：F2~F6
-        mode = VK_TO_MODE.get(vk)
-        if mode:
-            state.set(mode)
 
     def on_release(key):
         pressed.discard(key)
